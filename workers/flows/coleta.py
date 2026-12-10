@@ -41,8 +41,8 @@ def capturar_openweather(municipio: dict) -> float:
 
 
 @task(name="gravar-coleta", retries=3, retry_delay_seconds=5)
-def gravar_coleta(data_referencia: date, registros: list[dict]) -> None:
-    banco.gravar_coleta(data_referencia, registros, flow_run.id)
+def gravar_coleta(data_referencia: date, registros: list[dict], situacao: str) -> None:
+    banco.gravar_coleta(data_referencia, registros, situacao, flow_run.id)
 
 
 def _resultado(futuro):
@@ -76,11 +76,14 @@ def coleta_climatica() -> dict:
         erros = [e for e in (erro_om, erro_owm) if e]
         registros.append(regras.avaliar_municipio(municipio, om, temp_owm, erros))
 
-    # Grava antes de decidir se a coleta falhou: um dia ruim também fica auditável.
-    gravar_coleta(data_referencia, registros)
-
     suspeitos = [r for r in registros if r["status"] == "suspeito"]
     falhas = [r for r in registros if r["status"] == "falha"]
+    proporcao = len(falhas) / len(registros)
+    falhou = proporcao > PROPORCAO_MAXIMA_FALHAS
+
+    # Grava antes de levantar a falha: uma coleta ruim também fica auditável.
+    gravar_coleta(data_referencia, registros, "falha" if falhou else "ok")
+
     for r in suspeitos:
         logger.warning("SUSPEITO %s/%s: Open-Meteo %.1f °C x OpenWeatherMap %.1f °C (diferença %.1f °C)",
                        r["municipio"], r["uf"], r["temperatura_open_meteo_c"],
@@ -88,11 +91,10 @@ def coleta_climatica() -> dict:
     for r in falhas:
         logger.warning("FALHA %s/%s: %s", r["municipio"], r["uf"], r["erro"])
 
-    proporcao = len(falhas) / len(registros)
     logger.info("Resumo: %d ok, %d suspeitos, %d com falha (%.0f%%)",
                 len(registros) - len(suspeitos) - len(falhas), len(suspeitos), len(falhas), proporcao * 100)
 
-    if proporcao > PROPORCAO_MAXIMA_FALHAS:
+    if falhou:
         raise ColetaComFalha(
             f"{len(falhas)} de {len(registros)} municípios falharam ({proporcao:.0%}), "
             f"acima do limite de {PROPORCAO_MAXIMA_FALHAS:.0%}: falha geral, não pontual"

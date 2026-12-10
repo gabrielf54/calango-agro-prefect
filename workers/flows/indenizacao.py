@@ -17,8 +17,8 @@ def ler_carteira() -> list[dict]:
 
 
 @task(name="ler-coleta-do-dia", retries=3, retry_delay_seconds=5)
-def ler_coleta(data_referencia: date) -> dict[str, dict]:
-    return banco.ler_coleta(data_referencia)
+def ler_coleta(data_referencia: date) -> tuple[str | None, dict[str, dict]]:
+    return banco.ler_ultima_coleta_ok(data_referencia)
 
 
 @task(name="decidir-apolices")
@@ -27,8 +27,8 @@ def decidir(apolices: list[dict], coleta: dict[str, dict]) -> list[dict]:
 
 
 @task(name="gravar-decisoes", retries=3, retry_delay_seconds=5)
-def gravar_decisoes(data_referencia: date, decisoes: list[dict]) -> None:
-    banco.gravar_decisoes(data_referencia, decisoes, flow_run.id)
+def gravar_decisoes(data_referencia: date, decisoes: list[dict], coleta_id: str) -> None:
+    banco.gravar_decisoes(data_referencia, decisoes, coleta_id, flow_run.id)
 
 
 def _brl(valor: float) -> str:
@@ -47,19 +47,19 @@ def indenizacao(data_referencia: str | None = None) -> dict:
     dia = date.fromisoformat(data_referencia)
 
     apolices = ler_carteira()
-    coleta = ler_coleta(dia)
-    if not coleta:
-        raise ValueError(f"Não há coleta gravada para {dia}")
+    coleta_id, coleta = ler_coleta(dia)
+    if coleta_id is None:
+        raise ValueError(f"Não há coleta bem-sucedida gravada para {dia}")
 
     decisoes = decidir(apolices, coleta)
-    gravar_decisoes(dia, decisoes)
+    gravar_decisoes(dia, decisoes, coleta_id)
 
     indenizacoes = [d for d in decisoes if d["decisao"] == "indenizacao"]
     alertas = [d for d in decisoes if d["decisao"] == "alerta"]
     conferencia = [d for d in decisoes if d["decisao"] == "conferencia_manual"]
     total = sum(d["valor_indenizacao"] for d in indenizacoes)
 
-    logger.info("Data de referência %s: %d apólices avaliadas", dia, len(decisoes))
+    logger.info("Data de referência %s: %d apólices avaliadas com a coleta %s", dia, len(decisoes), coleta_id)
     for d in indenizacoes:
         logger.info("INDENIZAÇÃO %s (%s/%s, %s): %s — %s", d["apolice"], d["municipio"], d["uf"],
                     d["cultura"], _brl(d["valor_indenizacao"]), d["motivo"])

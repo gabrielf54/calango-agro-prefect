@@ -19,6 +19,7 @@ from prefect.automations import (
     ResourceSpecification,
     RunDeployment,
 )
+from prefect.client.orchestration import get_client
 from prefect.schedules import Cron
 
 from calango.config import FUSO
@@ -28,7 +29,7 @@ CODIGO = str(Path(__file__).parent)
 AUTOMATION = "indenizacao-apos-coleta"
 
 if __name__ == "__main__":
-    flow.from_source(source=CODIGO, entrypoint="flows/coleta.py:coleta_climatica").deploy(
+    id_coleta = flow.from_source(source=CODIGO, entrypoint="flows/coleta.py:coleta_climatica").deploy(
         name="coleta-diaria",
         work_pool_name=POOL,
         schedule=Cron("0 6 * * *", timezone=FUSO),
@@ -42,6 +43,9 @@ if __name__ == "__main__":
         tags=["calango-agro", "indenizacao"],
     )
 
+    with get_client(sync_client=True) as cliente:
+        id_flow_coleta = cliente.read_deployment(id_coleta).flow_id
+
     try:
         Automation.read(name=AUTOMATION).delete()
     except Exception:
@@ -51,12 +55,15 @@ if __name__ == "__main__":
         name=AUTOMATION,
         description="Dispara a indenização quando a coleta-climatica termina como Completed.",
         trigger=EventTrigger(
-            # Só Completed: uma coleta Failed ou Crashed não dispara nada.
-            expect={"prefect.flow-run.Completed"},
+            # Cada run do flow de coleta que entra em Completed dispara uma vez.
+            # Failed ou Crashed não disparam nada.
+            match=ResourceSpecification({"prefect.resource.id": "prefect.flow-run.*"}),
             match_related=ResourceSpecification({
                 "prefect.resource.role": "flow",
-                "prefect.resource.name": "coleta-climatica",
+                "prefect.resource.id": [f"prefect.flow.{id_flow_coleta}"],
             }),
+            for_each={"prefect.resource.id"},
+            expect={"prefect.flow-run.Completed"},
             posture=Posture.Reactive,
             threshold=1,
             within=timedelta(0),

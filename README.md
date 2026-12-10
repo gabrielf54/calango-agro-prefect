@@ -88,7 +88,7 @@ Dois flows, ligados por uma Automation:
 1. `ler-carteira` lê o `carteira.csv` (40 apólices) e o flow tira os municípios repetidos: 20 municípios, cada um consultado uma vez.
 2. `capturar-open-meteo` e `capturar-openweather` rodam com `.map()`: uma task por município e por fonte, em paralelo, cada uma com 2 novas tentativas. O Open-Meteo devolve a chuva diária dos 30 dias anteriores, a previsão de hoje até 6 dias à frente e a temperatura atual. O OpenWeatherMap devolve a temperatura atual.
 3. Cada município vira `ok`, `suspeito` (as duas temperaturas diferem em mais de 3 °C) ou `falha` (uma das fontes falhou depois das tentativas).
-4. `gravar-coleta` grava os 20 municípios no `calango-db` com a data do dia.
+4. `gravar-coleta` grava a execução e os 20 municípios no `calango-db`, com a data do dia e a situação da coleta (`ok` ou `falha`).
 5. Se mais de 20% dos municípios falharam, o flow levanta `ColetaComFalha` e termina como Failed. Senão, grava a data na Variable `calango_agro_data_referencia` e termina como Completed.
 
 **Automation `indenizacao-apos-coleta`**: evento `prefect.flow-run.Completed` do flow `coleta-climatica` → roda o deployment `indenizacao-pos-coleta`. Failed e Crashed não disparam nada.
@@ -96,7 +96,7 @@ Dois flows, ligados por uma Automation:
 **`indenizacao`** (deployment `indenizacao-pos-coleta`, sem agendamento)
 
 1. Lê a data na Variable (ou recebe `data_referencia` como parâmetro, para reprocessar um dia).
-2. `ler-coleta-do-dia` busca a coleta daquela data no banco.
+2. `ler-coleta-do-dia` busca no banco a última coleta bem-sucedida daquela data.
 3. `decidir-apolices` aplica as regras a cada apólice:
    - município suspeito ou com falha → `conferencia_manual`, sem indenização nem alerta;
    - acumulado < limite → `indenizacao`, valor = valor segurado × fator;
@@ -128,17 +128,22 @@ Cada município é consultado em duas fontes independentes, e a temperatura atua
 
 Tudo o que foi usado e decidido em cada dia fica no `calango-db`, identificado pela data:
 
-- `coleta_municipio`: por município, a chuva de cada um dos 37 dias (`chuva_diaria_mm`), o acumulado, a previsão, as duas temperaturas, a diferença, o status e o erro, se houve.
-- `decisao_apolice`: por apólice, o limite, o acumulado usado, a decisão, o valor e o motivo em texto ("128.4 mm < limite de 150.0 mm").
+- `coleta_execucao`: uma linha por execução da coleta, com a data, a situação (`ok` ou `falha`) e as contagens de suspeitos e falhas.
+- `coleta_municipio`: por execução e por município, a chuva de cada um dos 37 dias (`chuva_diaria_mm`), o acumulado, a previsão, as duas temperaturas, a diferença, o status e o erro, se houve.
+- `decisao_apolice`: por data e por apólice, o limite, o acumulado usado, a decisão, o valor, o motivo em texto ("124.5 mm < limite de 150.0 mm") e o id da coleta que embasou a decisão (`coleta_flow_run_id`).
 
-As duas tabelas guardam o `flow_run_id`, que leva à run na interface do Prefect, com os logs de cada task. Para responder a uma contestação:
+Cada execução da coleta fica guardada à parte, inclusive as que falharam: uma coleta ruim rodada depois nunca apaga a boa. A indenização usa a última coleta `ok` do dia. Os ids são os mesmos das runs no Prefect, então de uma decisão se chega aos logs de cada task. Para responder a uma contestação:
 
 ```bash
 docker exec -it calango-db psql -U calango -d calango -c \
-  "SELECT * FROM decisao_apolice WHERE apolice = 'AGR-0001' ORDER BY data_referencia DESC;"
+  "SELECT d.data_referencia, d.decisao, d.motivo, c.chuva_diaria_mm
+     FROM decisao_apolice d
+     JOIN coleta_municipio c ON c.flow_run_id = d.coleta_flow_run_id
+                            AND c.municipio = d.municipio AND c.uf = d.uf
+    WHERE d.apolice = 'AGR-0019' ORDER BY d.data_referencia DESC;"
 ```
 
-O banco fica fora dos workers porque coleta e indenização podem rodar em containers diferentes: um arquivo gravado por um worker não existe no outro. A Variable do Prefect também não serve para isso, porque aceita no máximo 5.000 caracteres. Por ela passa só a data de referência. Rodar a coleta ou a indenização de novo no mesmo dia regrava aquele dia numa transação (apaga e insere), sem duplicar linhas.
+O banco fica fora dos workers porque coleta e indenização podem rodar em containers diferentes: um arquivo gravado por um worker não existe no outro. A Variable do Prefect também não serve para isso, porque aceita no máximo 5.000 caracteres. Por ela passa só a data de referência. Rodar a indenização de novo para a mesma data substitui as decisões daquele dia numa transação (apaga e insere), sem duplicar linhas.
 
 ### Chave exposta
 
@@ -149,7 +154,7 @@ A chave do OpenWeatherMap fica num Secret Block (`openweather-api-key`), guardad
 - **Prefect em vez de um cron com script:** o problema pede agendamento com fuso, novas tentativas por município, execução distribuída e um flow que reage ao fim do outro. No Prefect, isso é `@task(retries=...)`, `.map()`, work pool e Automation, sem código de infraestrutura.
 - **Automation em vez de um flow chamar o outro:** a coleta não sabe que a indenização existe. Dá para mudar, pausar ou reprocessar a indenização sem tocar na coleta, e a regra "só depois de uma coleta bem-sucedida" fica num lugar só, visível na interface.
 - **Work pool do tipo process com o código dentro da imagem:** é o que o enunciado pede. Mudar um flow exige `build`, subir os workers de novo e rodar o `deploy.py` outra vez.
-- **Gravar a coleta antes de decidir se ela falhou:** o dia ruim também fica registrado, com o erro de cada município.
+- **Gravar a coleta antes de levantar a falha:** a coleta ruim também fica registrada, com o erro de cada município, marcada como `falha` para não ser usada pela indenização.
 
 ## Estrutura
 
