@@ -1,0 +1,16 @@
+# Mesma versão do server: versões diferentes podem ser incompatíveis.
+FROM prefecthq/prefect:3.7.6-python3.12
+
+WORKDIR /opt/prefect
+ENV PYTHONPATH=/opt/prefect
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Código e carteira dentro da imagem: mudou algo, novo build.
+COPY calango/ ./calango/
+COPY flows/ ./flows/
+COPY dados/ ./dados/
+COPY deploy.py .
+
+CMD ["prefect", "worker", "start", "--pool", "calango-agro"]

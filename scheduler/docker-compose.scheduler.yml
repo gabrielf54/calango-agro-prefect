@@ -1,0 +1,83 @@
+# Máquina do scheduler: Prefect server (API + UI), o Postgres dele e o banco
+# de auditoria da Calango Agro. Não executa flows; quem executa são os workers.
+#
+#   cp .env.example .env
+#   docker compose -f docker-compose.scheduler.yml up -d
+#   UI: http://localhost:4200
+
+name: calango-agro-scheduler
+
+services:
+  prefect-postgres:
+    image: postgres:16-alpine
+    container_name: calango-prefect-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PREFECT_DB_USER}
+      POSTGRES_PASSWORD: ${PREFECT_DB_PASSWORD}
+      POSTGRES_DB: ${PREFECT_DB_NAME}
+    volumes:
+      - prefect_metadados:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  prefect-server:
+    image: prefecthq/prefect:3.7.6-python3.12
+    container_name: calango-prefect-server
+    restart: unless-stopped
+    depends_on:
+      prefect-postgres:
+        condition: service_healthy
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://${PREFECT_DB_USER}:${PREFECT_DB_PASSWORD}@prefect-postgres:5432/${PREFECT_DB_NAME}
+      PREFECT_SERVER_API_HOST: "0.0.0.0"
+      PREFECT_UI_API_URL: "http://localhost:4200/api"
+    command: prefect server start --host 0.0.0.0
+    ports:
+      - "4200:4200"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4200/api/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Roda uma vez: cria o work pool que os workers escutam.
+  prefect-init:
+    image: prefecthq/prefect:3.7.6-python3.12
+    container_name: calango-prefect-init
+    restart: "no"
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+    environment:
+      PREFECT_API_URL: "http://prefect-server:4200/api"
+    command: >
+      bash -c "prefect work-pool create calango-agro --type process --overwrite"
+
+  # Banco de auditoria: coleta por município e decisão por apólice, por data.
+  # Fica fora do Postgres do Prefect para não misturar dado de negócio com
+  # metadado do orquestrador. Os workers chegam nele pela porta 5433.
+  calango-db:
+    image: postgres:16-alpine
+    container_name: calango-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CALANGO_DB_USER}
+      POSTGRES_PASSWORD: ${CALANGO_DB_PASSWORD}
+      POSTGRES_DB: ${CALANGO_DB_NAME}
+    ports:
+      - "5433:5432"
+    volumes:
+      - calango_auditoria:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  prefect_metadados:
+  calango_auditoria:

@@ -1,0 +1,4 @@
+# O Prefect já vem na imagem base.
+requests>=2.32,<3
+psycopg[binary]>=3.2,<3.3
+tzdata
