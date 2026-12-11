@@ -49,6 +49,14 @@ Pré-requisitos: Docker Desktop e uma API key do OpenWeatherMap (chave nova pode
    docker compose -f docker-compose.worker.yml exec prefect-worker prefect deployment run indenizacao/indenizacao-pos-coleta --param data_referencia=2026-12-10
    ```
 
+7. Para rodar os testes das regras de negócio e do tratamento de erro das APIs (sem Prefect, banco nem rede):
+
+   ```bash
+   docker compose -f docker-compose.worker.yml run --rm -v "$PWD/tests:/opt/prefect/tests" prefect-worker python -m unittest -v tests.test_regras
+   ```
+
+As evidências da execução (prints da interface do Prefect e do banco) estão em [`evidencias.pdf`](evidencias.pdf).
+
 Para desligar: `docker compose -f docker-compose.worker.yml down` em `workers/` e depois `docker compose -f docker-compose.scheduler.yml down` em `scheduler/`. Sem `-v`, os volumes guardam os deployments, as runs e a auditoria.
 
 ## Arquitetura
@@ -102,15 +110,15 @@ Dois flows, ligados por uma Automation:
    - acumulado < limite → `indenizacao`, valor = valor segurado × fator;
    - limite ≤ acumulado ≤ 1,2 × limite e previsão de 7 dias < 5 mm → `alerta`;
    - o resto → `sem_gatilho`.
-4. `gravar-decisoes` grava a decisão de cada apólice com a data, e o flow registra no log e num artifact de markdown as indenizações, os alertas e a lista de conferência manual.
+4. `gravar-decisoes` grava a decisão de cada apólice com a data e o id da run de indenização, e o flow registra no log e num artifact de markdown as indenizações, os alertas e a lista de conferência manual.
 
-As regras ficam em `workers/calango/regras.py`, sem Prefect nem banco, e as chamadas às APIs em `workers/calango/fontes.py`.
+As regras ficam em `workers/calango/regras.py`, sem Prefect nem banco, e as chamadas às APIs em `workers/calango/fontes.py`. Os testes em `workers/tests/test_regras.py` cobrem os limites de cada regra (inclusive o alerta, que depende do clima do dia para aparecer numa run real) e conferem que o erro da API não traz a URL nem a chave.
 
 ## O que foi decidido para cada problema do script antigo
 
 ### Não termina a tempo
 
-O script consultava um município por vez. Agora cada município é uma task, e o `.map()` do Prefect manda todas ao mesmo tempo, sem threads escritas à mão. Na execução de teste, as 40 consultas (20 municípios × 2 fontes) levaram poucos segundos. Para os 400 municípios da próxima safra, a carga cresce em tasks dentro da mesma run, e cada run diária roda num worker. Se o volume crescer mais, dá para quebrar a carteira por região em várias runs e subir mais workers (`--scale` ou outra máquina apontando para o mesmo server), sem mudar o código dos flows.
+O script consultava um município por vez. Agora cada município é uma task, e o `.map()` do Prefect manda todas ao mesmo tempo, sem threads escritas à mão. Na execução de teste, as 40 consultas (20 municípios × 2 fontes) levaram poucos segundos. Para os 400 municípios da próxima safra, a carga cresce em tasks dentro da mesma run, e cada run diária roda num worker. Se o volume crescer mais, dá para quebrar a carteira por região em várias runs e subir mais workers (`--scale` ou outra máquina apontando para o mesmo server), sem mudar o código dos flows. O limite passa a ser o da API: o plano gratuito do OpenWeatherMap aceita 60 chamadas por minuto, e 400 chamadas disparadas juntas receberiam HTTP 429 e derrubariam a coleta pela regra dos 20%. Para essa escala, o próximo passo é um rate limit global do Prefect (`rate_limit` com um global concurrency limit) nas tasks do OpenWeatherMap, ou um plano pago da API. Com os 20 municípios de hoje, não é necessário.
 
 ### Um erro para tudo
 
@@ -118,11 +126,11 @@ Cada consulta é uma task separada, com 2 novas tentativas (10 s entre elas) par
 
 ### Dados perdidos
 
-O agendamento mora no Prefect server, não num notebook: os containers sobem com `restart: unless-stopped`, e a coleta das 06:00 não depende de ninguém ligar a máquina. Se um dia ainda assim não rodar, a chuva não se perde: o acumulado é calculado a partir da série dos últimos 30 dias que o Open-Meteo devolve, e a coleta do dia seguinte já traz o dia que faltou. Uma coleta pode ser disparada a qualquer momento pela interface ou pelo comando do passo 5.
+O agendamento mora no Prefect server, não num notebook: os containers sobem com `restart: unless-stopped`, e a coleta das 06:00 não depende de ninguém ligar a máquina. O server cria as runs dos próximos dias com antecedência. Se às 06:00 nenhum worker estiver de pé, a run fica na fila marcada como atrasada e roda assim que um worker voltar. Isso aconteceu de verdade durante os testes: o ambiente Docker inteiro, que roda num notebook, estava desligado às 06:00 de 11/12, e quando voltou a run atrasada rodou sozinha, 9h35 depois (print P03c do `evidencias.pdf`). Em produção, o server fica numa máquina sempre ligada e os workers em outras. Se um dia ainda assim não rodar, a chuva não se perde: o acumulado é calculado a partir da série dos últimos 30 dias que o Open-Meteo devolve, e a coleta do dia seguinte já traz o dia que faltou. Uma coleta pode ser disparada a qualquer momento pela interface ou pelo comando do passo 5.
 
 ### Pagamento indevido
 
-Cada município é consultado em duas fontes independentes, e a temperatura atual de uma é conferida com a da outra. Uma diferença maior que 3 °C indica que uma das estações está com defeito, e as apólices desse município vão para conferência manual em vez de gerar indenização ou alerta. Município sem resposta de uma das fontes também vai para a conferência. Um dia sem medição na série de chuva conta como falha, em vez de virar 0 mm. A conferência compara temperatura, que é o que as duas APIs oferecem de forma gratuita para o dia atual: uma estação que erre só a chuva e acerte a temperatura não seria pega por ela.
+Cada município é consultado em duas fontes independentes, e a temperatura atual de uma é conferida com a da outra. Uma diferença maior que 3 °C indica que uma das estações está com defeito, e as apólices desse município vão para conferência manual em vez de gerar indenização ou alerta. A diferença é comparada com 2 casas decimais, a precisão do OpenWeatherMap, para que 3,04 °C não seja arredondado para 3,0 e passe como ok. Município sem resposta de uma das fontes também vai para a conferência. Um dia sem medição na série de chuva conta como falha, em vez de virar 0 mm. A conferência compara temperatura, que é o que as duas APIs oferecem de forma gratuita para o dia atual: uma estação que erre só a chuva e acerte a temperatura não seria pega por ela.
 
 ### Sem prova
 
@@ -130,7 +138,7 @@ Tudo o que foi usado e decidido em cada dia fica no `calango-db`, identificado p
 
 - `coleta_execucao`: uma linha por execução da coleta, com a data, a situação (`ok` ou `falha`) e as contagens de suspeitos e falhas.
 - `coleta_municipio`: por execução e por município, a chuva de cada um dos 37 dias (`chuva_diaria_mm`), o acumulado, a previsão, as duas temperaturas, a diferença, o status e o erro, se houve.
-- `decisao_apolice`: por data e por apólice, o limite, o acumulado usado, a decisão, o valor, o motivo em texto ("124.5 mm < limite de 150.0 mm") e o id da coleta que embasou a decisão (`coleta_flow_run_id`).
+- `decisao_apolice`: por execução da indenização, por data e por apólice, o limite, o acumulado usado, a decisão, o valor, o motivo em texto ("124.5 mm < limite de 150.0 mm") e o id da coleta que embasou a decisão (`coleta_flow_run_id`).
 
 Cada execução da coleta fica guardada à parte, inclusive as que falharam: uma coleta ruim rodada depois nunca apaga a boa. A indenização usa a última coleta `ok` do dia. Os ids são os mesmos das runs no Prefect, então de uma decisão se chega aos logs de cada task. Para responder a uma contestação:
 
@@ -140,10 +148,10 @@ docker exec -it calango-db psql -U calango -d calango -c \
      FROM decisao_apolice d
      JOIN coleta_municipio c ON c.flow_run_id = d.coleta_flow_run_id
                             AND c.municipio = d.municipio AND c.uf = d.uf
-    WHERE d.apolice = 'AGR-0019' ORDER BY d.data_referencia DESC;"
+    WHERE d.apolice = 'AGR-0019' ORDER BY d.data_referencia DESC, d.gravado_em DESC;"
 ```
 
-O banco fica fora dos workers porque coleta e indenização podem rodar em containers diferentes: um arquivo gravado por um worker não existe no outro. A Variable do Prefect também não serve para isso, porque aceita no máximo 5.000 caracteres. Por ela passa só a data de referência. Rodar a indenização de novo para a mesma data substitui as decisões daquele dia numa transação (apaga e insere), sem duplicar linhas.
+O banco fica fora dos workers porque coleta e indenização podem rodar em containers diferentes: um arquivo gravado por um worker não existe no outro. A Variable do Prefect também não serve para isso, porque aceita no máximo 5.000 caracteres. Por ela passa só a data de referência. Rodar a indenização de novo para a mesma data (por exemplo, porque uma segunda coleta do dia terminou bem) não apaga nada: as decisões novas entram com o id da nova run, e a lista que já tinha sido usada continua guardada. Se a task de gravação for repetida por um retry, a mesma run não duplica linhas.
 
 ### Chave exposta
 
@@ -172,5 +180,6 @@ workers/
   flows/coleta.py
   flows/indenizacao.py
   calango/                       config, leitura da carteira, APIs, regras e banco
+  tests/test_regras.py           testes das regras e do erro sem a chave
 evidencias.pdf                   prints da execução
 ```

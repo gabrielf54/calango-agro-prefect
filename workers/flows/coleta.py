@@ -85,7 +85,7 @@ def coleta_climatica() -> dict:
     gravar_coleta(data_referencia, registros, "falha" if falhou else "ok")
 
     for r in suspeitos:
-        logger.warning("SUSPEITO %s/%s: Open-Meteo %.1f °C x OpenWeatherMap %.1f °C (diferença %.1f °C)",
+        logger.warning("SUSPEITO %s/%s: Open-Meteo %.1f °C x OpenWeatherMap %.2f °C (diferença %.2f °C)",
                        r["municipio"], r["uf"], r["temperatura_open_meteo_c"],
                        r["temperatura_openweather_c"], r["diferenca_temperatura_c"])
     for r in falhas:

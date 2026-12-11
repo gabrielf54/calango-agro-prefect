@@ -3,8 +3,9 @@
 Cada execução da coleta fica guardada à parte (coleta_execucao + coleta_municipio),
 inclusive as que falharam: uma coleta ruim nunca apaga uma boa. A indenização usa
 a última coleta bem-sucedida do dia, e cada decisão guarda o id dessa coleta.
-Rodar a indenização de novo para a mesma data substitui as decisões daquele dia,
-sem duplicar linhas.
+Cada execução da indenização também fica guardada à parte (decisao_apolice por
+flow_run_id): rodar de novo para a mesma data acrescenta decisões, nunca apaga
+a lista que já foi usada.
 """
 
 from datetime import date
@@ -37,9 +38,9 @@ CREATE TABLE IF NOT EXISTS coleta_municipio (
     status                    text        NOT NULL CHECK (status IN ('ok', 'suspeito', 'falha')),
     chuva_30d_mm              numeric(7,1),
     previsao_7d_mm            numeric(7,1),
-    temperatura_open_meteo_c  numeric(5,1),
-    temperatura_openweather_c numeric(5,1),
-    diferenca_temperatura_c   numeric(5,1),
+    temperatura_open_meteo_c  numeric(5,2),
+    temperatura_openweather_c numeric(5,2),
+    diferenca_temperatura_c   numeric(5,2),
     chuva_diaria_mm           jsonb,
     erro                      text,
     PRIMARY KEY (flow_run_id, municipio, uf)
@@ -61,10 +62,11 @@ CREATE TABLE IF NOT EXISTS decisao_apolice (
     valor_indenizacao   numeric(14,2) NOT NULL DEFAULT 0,
     motivo              text        NOT NULL,
     coleta_flow_run_id  uuid        REFERENCES coleta_execucao (flow_run_id),
-    flow_run_id         uuid,
+    flow_run_id         uuid        NOT NULL,
     gravado_em          timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (data_referencia, apolice)
+    PRIMARY KEY (flow_run_id, apolice)
 );
+CREATE INDEX IF NOT EXISTS decisao_apolice_data_idx ON decisao_apolice (data_referencia, apolice, gravado_em DESC);
 """
 
 
@@ -140,7 +142,8 @@ def gravar_decisoes(data_referencia: date, decisoes: list[dict], coleta_flow_run
                     flow_run_id: str) -> None:
     with _conectar() as conexao, conexao.cursor() as cursor:
         cursor.execute(ESQUEMA)
-        cursor.execute("DELETE FROM decisao_apolice WHERE data_referencia = %s", (data_referencia,))
+        # Se a task de gravação for repetida (retry), a mesma run não duplica linhas.
+        cursor.execute("DELETE FROM decisao_apolice WHERE flow_run_id = %s", (flow_run_id,))
         cursor.executemany(
             """
             INSERT INTO decisao_apolice (
